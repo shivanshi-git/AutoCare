@@ -40,11 +40,17 @@ try:
 except ImportError:
     OpenAI = None
 
+try:
+    from backend.db import StorageBackend
+except ImportError:
+    from db import StorageBackend
+
 # Load environment configuration from root .env
 load_dotenv(Path(__file__).parent.parent / ".env")
 
 SOURCE_DATA_DIR = Path(__file__).parent
 DATA_DIR = SOURCE_DATA_DIR
+storage = StorageBackend(DATA_DIR)
 
 # ---------------------------------------------------------------------------
 # Logging & Analytics for Knowledge Base Gaps
@@ -130,10 +136,7 @@ def decode_session(token: str) -> dict:
         raise HTTPException(status_code=401, detail="Invalid or expired session.")
 
 
-def load_users() -> list[dict]:
-    if USERS_PATH.exists():
-        with open(USERS_PATH, "r", encoding="utf-8") as file:
-            return json.load(file)
+def _default_users() -> list[dict]:
     defaults = [
         ("qa_admin", "QA Administrator", "QA Admin", "QA", os.getenv("DEFAULT_QA_ADMIN_PASSWORD", "QAAdmin123!")),
         ("qa_user", "QA Team Member", "QA", "QA", os.getenv("DEFAULT_QA_PASSWORD", "QAUpload123!")),
@@ -141,7 +144,7 @@ def load_users() -> list[dict]:
         ("production_user", "Production Reviewer", "Production", "Production", os.getenv("DEFAULT_PRODUCTION_PASSWORD", "Production123!")),
         ("parts_quality_user", "Parts Quality Reviewer", "Parts Quality", "Parts Quality", os.getenv("DEFAULT_PARTS_QUALITY_PASSWORD", "PartsQuality123!")),
     ]
-    users = [
+    return [
         {
             "id": f"usr_{uuid.uuid4().hex[:12]}",
             "username": username,
@@ -154,24 +157,18 @@ def load_users() -> list[dict]:
         }
         for username, name, role, department, password in defaults
     ]
-    with open(USERS_PATH, "w", encoding="utf-8") as file:
-        json.dump(users, file, indent=2)
-    return users
+
+
+def load_users() -> list[dict]:
+    return storage.load_users(_default_users)
 
 
 def save_users(users: list[dict]) -> None:
-    with open(USERS_PATH, "w", encoding="utf-8") as file:
-        json.dump(users, file, indent=2)
+    storage.save_users(users)
 
 
 def audit(action: str, principal: dict, target: str = "", details: Optional[dict] = None) -> None:
-    records = []
-    if AUDIT_LOG_PATH.exists():
-        try:
-            records = json.loads(AUDIT_LOG_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            records = []
-    records.append({
+    record = {
         "id": f"audit_{uuid.uuid4().hex[:12]}",
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "actor": principal.get("name") or principal.get("username", "System"),
@@ -179,8 +176,11 @@ def audit(action: str, principal: dict, target: str = "", details: Optional[dict
         "action": action,
         "target": target,
         "details": details or {},
-    })
-    AUDIT_LOG_PATH.write_text(json.dumps(records[-1000:], indent=2, ensure_ascii=False), encoding="utf-8")
+    }
+    try:
+        storage.append_audit(record)
+    except Exception as exc:
+        logger.warning("Unable to persist audit record: %s", exc)
 
 def authenticate(credentials: HTTPAuthorizationCredentials = Depends(security)):
     token = credentials.credentials
@@ -266,17 +266,11 @@ ESCALATIONS_PATH = DATA_DIR / "escalations.json"
 DOCUMENTS_PATH = DATA_DIR / "documents.json"
 DASHBOARD_ACTIVITY_PATH = DATA_DIR / "dashboard_activity.json"
 PROCESS_KNOWLEDGE_PATH = DATA_DIR / "autocare_process.json"
-UPLOADS_PATH = DATA_DIR / "uploads"
-UPLOADS_PATH.mkdir(exist_ok=True)
-with open(FAQ_PATH, "r", encoding="utf-8") as f:
-    FAQS = json.load(f)
-if DOCUMENTS_PATH.exists():
-    with open(DOCUMENTS_PATH, "r", encoding="utf-8") as f:
-        DOCUMENTS = json.load(f)
-else:
-    DOCUMENTS = []
-with open(PROCESS_KNOWLEDGE_PATH, "r", encoding="utf-8") as f:
-    PROCESS_KNOWLEDGE = json.load(f)
+UPLOADS_PATH = Path(os.getenv("UPLOADS_DIR", str(DATA_DIR / "uploads")))
+UPLOADS_PATH.mkdir(parents=True, exist_ok=True)
+FAQS = storage.load_faqs()
+DOCUMENTS = storage.load_documents()
+PROCESS_KNOWLEDGE = storage.load_process_knowledge()
 
 # Pre-compute embeddings for all FAQ questions
 FAQ_QUESTIONS = [faq["question"] for faq in FAQS]
@@ -315,22 +309,48 @@ def load_json_list(path: Path) -> list[dict]:
 
 
 def record_chat_activity(query: str, evidence: list[dict]) -> None:
-    activity = load_json_list(DASHBOARD_ACTIVITY_PATH)
-    activity.append({
+    item = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "query": query,
-        "document_grounded": any(item.get("document_id") for item in evidence),
-    })
+        "document_grounded": any(entry.get("document_id") for entry in evidence),
+    }
     cutoff = datetime.now() - timedelta(days=30)
-    activity = [
-        item for item in activity
-        if datetime.fromisoformat(item.get("timestamp", "1970-01-01T00:00:00")) >= cutoff
-    ]
     try:
-        with open(DASHBOARD_ACTIVITY_PATH, "w", encoding="utf-8") as file:
-            json.dump(activity, file, indent=2, ensure_ascii=False)
-    except OSError as exc:
+        storage.record_dashboard_activity(item, cutoff.isoformat(timespec="seconds"))
+    except Exception as exc:
         logger.warning("Unable to persist dashboard activity: %s", exc)
+
+
+def log_unanswered_gap(query: str, closest_match: Optional[str], confidence: float) -> None:
+    best_match_q = closest_match or "None"
+    unanswered_logger.info(
+        f"Unanswered Query: '{query}' | Closest Match: '{best_match_q}' | Confidence: {confidence:.2f}"
+    )
+    try:
+        storage.append_gap_entry({
+            "type": "unanswered",
+            "query": query,
+            "closest_match": best_match_q,
+            "confidence": round(float(confidence), 2),
+        })
+    except Exception as exc:
+        logger.warning("Unable to persist unanswered gap to store: %s", exc)
+
+
+def log_negative_feedback(query: str, matched_question: Optional[str], answer: str) -> None:
+    matched_q = matched_question or "None"
+    unanswered_logger.info(
+        f"Negative Feedback | Query: '{query}' | Matched Q: '{matched_q}' | Answer: '{answer}'"
+    )
+    try:
+        storage.append_gap_entry({
+            "type": "negative_feedback",
+            "query": query,
+            "matched_question": matched_q,
+            "answer": answer,
+        })
+    except Exception as exc:
+        logger.warning("Unable to persist negative feedback to store: %s", exc)
 
 CONFIDENCE_THRESHOLD = 0.45  # below this -> fallback response
 FALLBACK_ANSWER = (
@@ -589,8 +609,7 @@ def rebuild_document_index():
 
 
 def persist_documents():
-    with open(DOCUMENTS_PATH, "w", encoding="utf-8") as f:
-        json.dump(DOCUMENTS, f, indent=2, ensure_ascii=False)
+    storage.save_documents(DOCUMENTS)
 
 
 def public_document(doc: dict, include_content: bool = False) -> dict:
@@ -757,14 +776,7 @@ def default_admin_settings() -> dict:
 
 
 def load_admin_settings() -> dict:
-    if not ADMIN_SETTINGS_PATH.exists():
-        settings = default_admin_settings()
-        ADMIN_SETTINGS_PATH.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-        return settings
-    try:
-        return {**default_admin_settings(), **json.loads(ADMIN_SETTINGS_PATH.read_text(encoding="utf-8"))}
-    except (OSError, json.JSONDecodeError):
-        return default_admin_settings()
+    return storage.load_admin_settings(default_admin_settings())
 
 
 # ---------------------------------------------------------------------------
@@ -859,20 +871,14 @@ def get_admin_settings(principal: dict = Depends(require_permission("admin"))):
 @app.put("/api/admin/settings")
 def update_admin_settings(req: AdminSettingsRequest, principal: dict = Depends(require_permission("configure"))):
     settings = req.model_dump()
-    ADMIN_SETTINGS_PATH.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    storage.save_admin_settings(settings)
     audit("settings.updated", principal, "admin_settings", settings)
     return {"settings": settings}
 
 
 @app.get("/api/admin/audit")
 def get_audit_log(principal: dict = Depends(require_permission("admin")), limit: int = 200):
-    records = []
-    if AUDIT_LOG_PATH.exists():
-        try:
-            records = json.loads(AUDIT_LOG_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            records = []
-    return {"audit": list(reversed(records[-max(1, min(limit, 500)):]))}
+    return {"audit": storage.get_audit_logs(limit)}
 
 
 @app.put("/api/admin/documents/{document_id}/approval")
@@ -898,7 +904,20 @@ def root():
     return {
         "status": "ok",
         "message": "AutoCare QA Assistant API is running.",
+        "database": storage.backend_name,
         "openai_enabled": bool(os.getenv("OPENAI_API_KEY", "").strip() and OpenAI is not None),
+    }
+
+
+@app.get("/health")
+def health_check():
+    mongo_ok = storage.ping() if storage.is_mongo else False
+    if storage.require_mongo and not mongo_ok:
+        raise HTTPException(status_code=503, detail="MongoDB is unavailable.")
+    return {
+        "status": "ok",
+        "database": storage.backend_name,
+        "mongo_connected": mongo_ok,
     }
 
 
@@ -914,8 +933,8 @@ def dashboard_summary(principal: dict = Depends(require_permission("view"))):
     now = datetime.now(timezone.utc)
     now_naive = now.replace(tzinfo=None)
     settings = load_admin_settings()
-    activity = load_json_list(DASHBOARD_ACTIVITY_PATH)
-    escalations = load_json_list(ESCALATIONS_PATH)
+    activity = storage.load_dashboard_activity()
+    escalations = storage.load_escalations()
     today = now_naive.date()
     today_activity = []
     for item in activity:
@@ -1082,10 +1101,7 @@ def chat(req: ChatRequest, principal: dict = Depends(require_permission("view"))
 
     if not evidence or best_score < CONFIDENCE_THRESHOLD:
         # Log unanswered query details to identify knowledge base gaps
-        best_match_q = best_source or "None"
-        unanswered_logger.info(
-            f"Unanswered Query: '{query}' | Closest Match: '{best_match_q}' | Confidence: {best_score:.2f}"
-        )
+        log_unanswered_gap(query, best_source, best_score)
         return ChatResponse(
             answer=FALLBACK_ANSWER,
             confidence=round(best_score, 2),
@@ -1146,9 +1162,7 @@ def chat_stream(req: ChatRequest, principal: dict = Depends(require_permission("
         )
 
         if not evidence:
-            unanswered_logger.info(
-                f"Unanswered Query: '{query}' | Closest Match: '{best_source or 'None'}' | Confidence: {best_score:.2f}"
-            )
+            log_unanswered_gap(query, best_source, best_score)
             answer = FALLBACK_ANSWER
             mode = "local"
             for chunk in re.findall(r"\S+\s*", answer):
@@ -1175,9 +1189,7 @@ def chat_stream(req: ChatRequest, principal: dict = Depends(require_permission("
                 logger.warning("OpenAI streaming interrupted; using local fallback: %s", exc)
 
         if best_score < CONFIDENCE_THRESHOLD:
-            unanswered_logger.info(
-                f"Unanswered Query: '{query}' | Closest Match: '{best_source or 'None'}' | Confidence: {best_score:.2f}"
-            )
+            log_unanswered_gap(query, best_source, best_score)
             answer = FALLBACK_ANSWER
         else:
             answer = evidence[0].get("content", "").strip() or FALLBACK_ANSWER
@@ -1222,10 +1234,9 @@ def add_qa_pair(req: QAPairRequest, principal: dict = Depends(require_permission
     new_pair = {"question": question, "answer": answer, "department": dept}
     FAQS.append(new_pair)
 
-    # Persist the update to faqs.json
+    # Persist the update to storage
     try:
-        with open(FAQ_PATH, "w", encoding="utf-8") as f:
-            json.dump(FAQS, f, indent=2, ensure_ascii=False)
+        storage.save_faqs(FAQS)
     except Exception as e:
         FAQS.pop()  # Rollback memory
         raise HTTPException(
@@ -1541,10 +1552,9 @@ def delete_qa_pair(req: QADeleteRequest, principal: dict = Depends(require_permi
 
     FAQS = new_faqs
 
-    # Persist the update to faqs.json
+    # Persist the update to storage
     try:
-        with open(FAQ_PATH, "w", encoding="utf-8") as f:
-            json.dump(FAQS, f, indent=2, ensure_ascii=False)
+        storage.save_faqs(FAQS)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1570,94 +1580,25 @@ def verify_token(principal: dict = Depends(require_permission("admin"))):
 
 @app.get("/api/unanswered")
 def get_unanswered_queries(principal: dict = Depends(require_permission("admin")), limit: int = 50):
-    """Protected endpoint to retrieve and parse unresolved query gaps and negative feedback from log file."""
-    if not UNANSWERED_LOG_PATH.exists():
-        return {"queries": []}
-
-    queries = []
+    """Protected endpoint to retrieve unresolved query gaps and negative feedback."""
     try:
-        with open(UNANSWERED_LOG_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-        # Parse from newest to oldest
-        for line in reversed(lines):
-            line = line.strip()
-            if not line:
-                continue
-
-            parts = line.split(" - ", 1)
-            if len(parts) < 2:
-                continue
-            timestamp, msg = parts[0], parts[1]
-
-            if msg.startswith("Unanswered Query:"):
-                # Parse: Unanswered Query: '{query}' | Closest Match: '{closest}' | Confidence: {score}
-                q_match = re.search(
-                    r"Unanswered Query: '(.*?)' \| Closest Match: '(.*?)' \| Confidence: ([\d\.]+)",
-                    msg
-                )
-                if q_match:
-                    queries.append({
-                        "type": "unanswered",
-                        "timestamp": timestamp,
-                        "query": q_match.group(1),
-                        "closest_match": q_match.group(2),
-                        "confidence": float(q_match.group(3))
-                    })
-            elif msg.startswith("Negative Feedback"):
-                # Parse: Negative Feedback | Query: '{query}' | Matched Q: '{matched}' | Answer: '{answer}'
-                f_match = re.search(
-                    r"Negative Feedback \| Query: '(.*?)' \| Matched Q: '(.*?)' \| Answer: '(.*?)'",
-                    msg
-                )
-                if f_match:
-                    queries.append({
-                        "type": "negative_feedback",
-                        "timestamp": timestamp,
-                        "query": f_match.group(1),
-                        "matched_question": f_match.group(2),
-                        "answer": f_match.group(3)
-                    })
-
-            if len(queries) >= limit:
-                break
+        return {"queries": storage.list_gap_entries(limit=limit)}
     except Exception as e:
-        logger.error(f"Error reading unanswered queries log: {e}")
+        logger.error(f"Error reading unanswered queries: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to read unanswered queries log: {str(e)}"
         )
-    return {"queries": queries}
 
 
 @app.post("/api/unanswered/remove")
 def remove_unanswered_query(req: RemoveGapRequest, principal: dict = Depends(require_permission("admin"))):
-    """Remove a parsed gap log entry from the unanswered queries log file."""
-    if not UNANSWERED_LOG_PATH.exists():
-         raise HTTPException(status_code=404, detail="Log file not found")
-         
+    """Remove a parsed gap log entry."""
     try:
-        with open(UNANSWERED_LOG_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-            
-        new_lines = []
-        found = False
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            parts = stripped.split(" - ", 1)
-            if len(parts) >= 2:
-                timestamp, msg = parts[0], parts[1]
-                if timestamp.strip() == req.timestamp.strip() and f"'{req.query}'" in msg:
-                    found = True
-                    continue
-            new_lines.append(line)
-            
-        with open(UNANSWERED_LOG_PATH, "w", encoding="utf-8") as f:
-            f.writelines(new_lines)
-            
+        found = storage.remove_gap_entry(req.query, req.timestamp)
         return {"status": "success", "removed": found}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Log file not found")
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1667,17 +1608,7 @@ def remove_unanswered_query(req: RemoveGapRequest, principal: dict = Depends(req
 
 @app.post("/api/escalation", status_code=status.HTTP_201_CREATED)
 def submit_escalation(req: EscalationRequest):
-    """Save user escalation contact details and queries to escalations.json."""
-    escalations = []
-    if ESCALATIONS_PATH.exists():
-        try:
-            with open(ESCALATIONS_PATH, "r", encoding="utf-8") as f:
-                escalations = json.load(f)
-        except Exception as e:
-            logger.error(f"Error loading escalations: {e}")
-            escalations = []
-
-    # Add new ticket
+    """Save user escalation contact details and queries."""
     new_ticket = {
         "id": f"tkt_{int(time.time() * 1000)}",
         "name": req.name.strip(),
@@ -1685,15 +1616,13 @@ def submit_escalation(req: EscalationRequest):
         "phone": req.phone.strip(),
         "query": req.query.strip(),
         "department": req.department,
-        "reason": req.reason.strip(),
+        "reason": req.reason.strip() if req.reason else "",
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "status": "New"
     }
-    escalations.append(new_ticket)
 
     try:
-        with open(ESCALATIONS_PATH, "w", encoding="utf-8") as f:
-            json.dump(escalations, f, indent=2, ensure_ascii=False)
+        storage.add_escalation(new_ticket)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1706,12 +1635,8 @@ def submit_escalation(req: EscalationRequest):
 @app.get("/api/escalation")
 def list_escalations(principal: dict = Depends(require_permission("admin"))):
     """List all user escalation support tickets (admin protected)."""
-    if not ESCALATIONS_PATH.exists():
-        return {"escalations": []}
     try:
-        with open(ESCALATIONS_PATH, "r", encoding="utf-8") as f:
-            escalations = json.load(f)
-        return {"escalations": escalations}
+        return {"escalations": storage.load_escalations()}
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1722,26 +1647,10 @@ def list_escalations(principal: dict = Depends(require_permission("admin"))):
 @app.put("/api/escalation")
 def update_escalation_status(req: EscalationStatusRequest, principal: dict = Depends(require_permission("admin"))):
     """Update status of a support ticket (admin protected)."""
-    if not ESCALATIONS_PATH.exists():
-        raise HTTPException(status_code=404, detail="No tickets found")
     try:
-        # --- DB LAYER (swap here for Supabase) ---
-        with open(ESCALATIONS_PATH, "r", encoding="utf-8") as f:
-            tickets = json.load(f)
-
-        found = False
-        for t in tickets:
-            if t["id"] == req.ticket_id:
-                t["status"] = req.status
-                found = True
-                break
-
+        found = storage.update_escalation_status(req.ticket_id, req.status)
         if not found:
             raise HTTPException(status_code=404, detail="Ticket not found")
-
-        with open(ESCALATIONS_PATH, "w", encoding="utf-8") as f:
-            json.dump(tickets, f, indent=2, ensure_ascii=False)
-        # --- END DB LAYER ---
 
         audit("ticket.status_updated", principal, req.ticket_id, {"status": req.status})
         return {"status": "success"}
@@ -1757,22 +1666,10 @@ def update_escalation_status(req: EscalationStatusRequest, principal: dict = Dep
 @app.delete("/api/escalation/{ticket_id}", status_code=status.HTTP_200_OK)
 def delete_escalation(ticket_id: str, principal: dict = Depends(require_permission("admin"))):
     """Permanently delete a support ticket by ID (admin protected)."""
-    if not ESCALATIONS_PATH.exists():
-        raise HTTPException(status_code=404, detail="No tickets found")
     try:
-        # --- DB LAYER (swap here for Supabase) ---
-        with open(ESCALATIONS_PATH, "r", encoding="utf-8") as f:
-            tickets = json.load(f)
-
-        original_len = len(tickets)
-        tickets = [t for t in tickets if t["id"] != ticket_id]
-
-        if len(tickets) == original_len:
+        deleted = storage.delete_escalation(ticket_id)
+        if not deleted:
             raise HTTPException(status_code=404, detail="Ticket not found")
-
-        with open(ESCALATIONS_PATH, "w", encoding="utf-8") as f:
-            json.dump(tickets, f, indent=2, ensure_ascii=False)
-        # --- END DB LAYER ---
 
         audit("ticket.deleted", principal, ticket_id)
         return {"status": "success", "message": f"Ticket {ticket_id} permanently deleted."}
@@ -1789,9 +1686,7 @@ def delete_escalation(ticket_id: str, principal: dict = Depends(require_permissi
 def submit_feedback(req: FeedbackRequest):
     """Log thumbs up/down user feedback into the gaps/analytics log."""
     if req.rating == "down":
-        unanswered_logger.info(
-            f"Negative Feedback | Query: '{req.query}' | Matched Q: '{req.matched_question or 'None'}' | Answer: '{req.answer}'"
-        )
+        log_negative_feedback(req.query, req.matched_question, req.answer)
     else:
         logger.info(
             f"Positive Feedback | Query: '{req.query}' | Matched Q: '{req.matched_question or 'None'}'"
@@ -1886,8 +1781,7 @@ async def upload_pdf(file: UploadFile = File(...), principal: dict = Depends(req
         if added_count > 0:
             # Persist update
             try:
-                with open(FAQ_PATH, "w", encoding="utf-8") as f:
-                    json.dump(FAQS, f, indent=2, ensure_ascii=False)
+                storage.save_faqs(FAQS)
             except Exception as e:
                 # Rollback
                 for _ in range(added_count):
@@ -1950,7 +1844,7 @@ def serve_static_root(filename: str):
 
 
 if __name__ == "__main__":
-    import uvicorn
+    import uvicorn  
     port = int(os.getenv("PORT", 8000))
     uvicorn.run("main:app", host="0.0.0.0", port=port, reload=True)
 

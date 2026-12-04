@@ -1,0 +1,62 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: autocare-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: autocare-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      MONGO_URI: "mongodb://mongo:27017"
+      MONGO_DB_NAME: "${MONGO_DB_NAME:-autocare}"
+      REQUIRE_MONGO: "true"
+      API_KEY: "${API_KEY:-admin-secret-key}"
+      AUTH_SECRET: "${AUTH_SECRET:-admin-secret-key}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      DISABLE_FASTEMBED: "${DISABLE_FASTEMBED:-}"
+    volumes:
+      - ./backend/uploads:/app/backend/uploads
+      - fastembed_cache:/root/.cache
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  frontend:
+    image: nginx:alpine
+    container_name: autocare-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    volumes:
+      - ./frontend:/usr/share/nginx/html:ro
+      - ./frontend/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  mongo_data:
+  fastembed_cache:

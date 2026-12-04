@@ -1015,7 +1015,7 @@ if (urlParams.has("api")) {
 }
 const API_BASE = window.API_BASE || localStorage.getItem("API_BASE") || (
   window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost"
-    ? "http://127.0.0.1:8005"
+    ? (window.location.port === "8005" || window.location.port === "8000" ? window.location.origin : `http://${window.location.hostname}:8000`)
     : (window.location.hostname.includes("onrender.com") || window.location.hostname.includes("autocare"))
       ? "https://autocare-backend-qdkf.onrender.com"
       : window.location.origin

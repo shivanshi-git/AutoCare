@@ -87,6 +87,21 @@ Logs **unanswered queries** and **negative feedback** to identify knowledge base
 
 ## 🚀 Quick Start
 
+### Option 1: Docker + Local MongoDB (Recommended)
+
+Runs the FastAPI backend, Nginx frontend, and a local MongoDB 7 container (no Atlas required). Existing JSON/log data is automatically seeded into MongoDB on first startup.
+
+```bash
+docker compose up --build
+```
+
+- **Customer Chatbot:** `http://localhost:3000`
+- **Admin Portal:** `http://localhost:3000/admin`
+- **Backend API & Docs:** `http://localhost:8000/docs`
+- **Local MongoDB:** `mongodb://localhost:27017` (database: `autocare`)
+
+### Option 2: Run Locally (Without Docker)
+
 ```bash
 # Clone
 git clone https://github.com/shivanshi-git/AutoCare.git
